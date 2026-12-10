@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Final
 
+import httpx
+import openai
 import pytest
 
 import litellm
@@ -1530,7 +1532,7 @@ def test_convert_to_model_response_object_with_real_error():
         },
     }
 
-    with pytest.raises(Exception) as exc_info:  # noqa: PT011  # message rides on .message, str() is empty
+    with pytest.raises(Exception) as exc_info:  # noqa: PT011  # bare Exception from the 200 error check
         convert_to_model_response_object(
             model_response_object=ModelResponse(),
             response_object=response_object,
@@ -3497,3 +3499,50 @@ def test_url_citation_annotations_keep_provider_keys() -> None:
 )
 def test_json_mode_tool_call_detection_reads_models_and_dicts_alike(tool_calls: list[object], expected: bool) -> None:
     assert should_convert_tool_call_to_json_mode(tool_calls, convert_tool_call_to_json_mode=True) is expected
+
+
+
+def _complete_against(transport: httpx.MockTransport, is_async: bool) -> None:
+    request_kwargs: Final = {
+        "model": "openai/fake",
+        "api_base": "http://stub.invalid/v1",
+        "api_key": "unused",
+        "messages": [{"role": "user", "content": "hi"}],
+        "num_retries": 0,
+    }
+    if is_async:
+        async_client: Final = openai.AsyncOpenAI(
+            api_key="unused", base_url="http://stub.invalid/v1", http_client=httpx.AsyncClient(transport=transport)
+        )
+        asyncio.run(litellm.acompletion(**request_kwargs, client=async_client))
+        return
+    sync_client: Final = openai.OpenAI(
+        api_key="unused", base_url="http://stub.invalid/v1", http_client=httpx.Client(transport=transport)
+    )
+    litellm.completion(**request_kwargs, client=sync_client)
+
+
+@pytest.mark.parametrize(
+    ("error_body", "expected_exception", "expected_status"),
+    (
+        (
+            {"message": "Provider returned error: upstream overloaded", "code": 502},
+            litellm.BadGatewayError,
+            502,
+        ),
+        ({"message": "Rate limit exceeded: free-models-per-day", "code": 429}, litellm.RateLimitError, 429),
+        ({"message": "Upstream overloaded"}, litellm.BadRequestError, 422),
+    ),
+    ids=["code-502", "code-429", "no-code"],
+)
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+def test_an_error_object_in_a_200_response_keeps_the_provider_message(
+    error_body: dict[str, str | int], expected_exception: type[Exception], expected_status: int, is_async: bool
+) -> None:
+    transport: Final = httpx.MockTransport(lambda _request: httpx.Response(200, json={"error": error_body}))
+
+    with pytest.raises(expected_exception) as exc_info:
+        _complete_against(transport, is_async)
+
+    assert exc_info.value.status_code == expected_status
+    assert exc_info.value.message.endswith(f"OpenAIException - {error_body['message']}")
