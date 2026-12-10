@@ -21,6 +21,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+from litellm.litellm_core_utils.core_helpers import get_or_create_metadata_bucket
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -34,6 +35,7 @@ from litellm.llms.mistral.ocr.guardrail_translation.handler import OCRHandler
 from litellm.llms.openai.chat.guardrail_translation.handler import (
     OpenAIChatCompletionsHandler,
 )
+from litellm.llms.openai.embeddings.guardrail_translation.handler import OpenAIEmbeddingsHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import (
     OpenAIResponsesHandler,
 )
@@ -3422,3 +3424,52 @@ async def test_moderation_hook_lets_responses_compact_through_without_a_translat
 
     assert result is data
     assert guardrail.apply_calls == []
+
+
+@pytest.mark.parametrize("hook", ["async_pre_call_hook", "async_moderation_hook"])
+@pytest.mark.parametrize(
+    ("call_type", "handler", "body"),
+    [
+        (CallTypes.acompletion, OpenAIChatCompletionsHandler, {"messages": [{"role": "user", "content": "hello"}]}),
+        (CallTypes.aembedding, OpenAIEmbeddingsHandler, {"input": "hello"}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_input_guardrails_keep_spend_log_metadata_in_the_routes_metadata_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+    hook: str,
+    call_type: CallTypes,
+    handler: type[BaseTranslation],
+    body: dict[str, object],
+) -> None:
+    _patch_translation_mappings(monkeypatch, {call_type: handler})
+    guardrail: Final = _AuditRecordingGuardrail()
+    metadata: Final = {
+        "session_id": "session-1",
+        "spend_logs_metadata": {"trace": "abc"},
+        "requester_ip_address": "10.0.0.1",
+        "user_api_key_user_id": "request-user",
+    }
+    data: Final = {"guardrail_to_apply": guardrail, "model": "gpt-4o-mini", **body, "metadata": metadata}
+    user_api_key_dict: Final = UserAPIKeyAuth(user_id="auth-user", team_id="team-1")
+
+    if hook == "async_pre_call_hook":
+        await UnifiedLLMGuardrails().async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict, cache=DualCache(), data=data, call_type=call_type.value
+        )
+    else:
+        await UnifiedLLMGuardrails().async_moderation_hook(
+            data=data, user_api_key_dict=user_api_key_dict, call_type=call_type.value
+        )
+
+    bucket_name, bucket = get_or_create_metadata_bucket(data)
+    assert bucket_name == "metadata"
+    assert bucket is metadata
+    assert metadata["session_id"] == "session-1"
+    assert metadata["spend_logs_metadata"] == {"trace": "abc"}
+    assert metadata["requester_ip_address"] == "10.0.0.1"
+    assert metadata["user_api_key_user_id"] == "request-user"
+    assert metadata["user_api_key_team_id"] == "team-1"
+    assert [entry["guardrail_name"] for entry in metadata["standard_logging_guardrail_information"]] == [
+        "audit-recorder"
+    ]

@@ -399,7 +399,7 @@ def test_initializer_reads_optional_params_flattened_like_ui():
 
 
 def test_initializer_reads_nested_optional_params():
-    from types import MappingProxyType, SimpleNamespace
+    from types import SimpleNamespace
 
     from litellm.types.guardrails import LitellmParams
 
@@ -894,8 +894,9 @@ async def test_response_envelope_and_block_replaces_response():
     assert payload["request"]["structured_messages"] == [{"role": "user", "content": "original prompt"}]
 
 
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
 @pytest.mark.asyncio
-async def test_post_call_resolves_request_from_responses_input_when_messages_absent():
+async def test_post_call_resolves_request_from_responses_input_when_messages_absent(metadata_key):
     g = _make_guardrail()
     g.async_handler.post.return_value = _mock_response("NONE")
     response = ModelResponse(
@@ -906,7 +907,7 @@ async def test_post_call_resolves_request_from_responses_input_when_messages_abs
         "model": "gpt-4o-mini",
         "input": "responses-surface prompt",
         "response": response,
-        "litellm_metadata": {"user_api_key_request_route": "/v1/responses"},
+        metadata_key: {"user_api_key_request_route": "/v1/responses"},
     }
 
     await g.apply_guardrail(
