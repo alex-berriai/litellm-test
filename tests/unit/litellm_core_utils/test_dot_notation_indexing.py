@@ -2,15 +2,16 @@
 Tests for litellm.litellm_core_utils.dot_notation_indexing module.
 """
 
+import copy
 from types import MappingProxyType
 from typing import Final
 
 import pytest
 
 from litellm.litellm_core_utils.dot_notation_indexing import (
-    get_nested_value,
     delete_nested_value,
     delete_nested_values,
+    get_nested_value,
 )
 
 
@@ -82,16 +83,10 @@ class TestGetNestedValue:
 
         # Test accessing nested values within kubernetes.io
         assert get_nested_value(jwt_token, "kubernetes\\.io.pod.name") == "pod-name"
-        assert (
-            get_nested_value(jwt_token, "kubernetes\\.io.serviceaccount.name")
-            == "serviceaccount-name"
-        )
+        assert get_nested_value(jwt_token, "kubernetes\\.io.serviceaccount.name") == "serviceaccount-name"
 
         # Test accessing regular keys still works
-        assert (
-            get_nested_value(jwt_token, "sub")
-            == "system:serviceaccount:namespace:serviceaccount-name"
-        )
+        assert get_nested_value(jwt_token, "sub") == "system:serviceaccount:namespace:serviceaccount-name"
 
     def test_mixed_escaped_and_regular_dots(self):
         """Test path with both escaped dots (in keys) and regular dots (separators)."""
@@ -118,9 +113,7 @@ class TestDeleteNestedValue:
 
     def test_delete_array_wildcard(self):
         """Test deleting a field from all array elements."""
-        data = {
-            "tools": [{"name": "t1", "secret": "s1"}, {"name": "t2", "secret": "s2"}]
-        }
+        data = {"tools": [{"name": "t1", "secret": "s1"}, {"name": "t2", "secret": "s2"}]}
         result = delete_nested_value(data, "tools[*].secret")
         assert result == {"tools": [{"name": "t1"}, {"name": "t2"}]}
 
@@ -156,3 +149,44 @@ def test_delete_nested_values_removes_every_path_and_leaves_the_input_untouched(
     assert result == {"tools": [{"name": "t1"}, {"name": "t2"}], "meta": {"keep": 1}}
     assert payload["tools"] == [{"name": "t1", "secret": "s1"}, {"name": "t2", "secret": "s2"}]
     assert payload["meta"] == {"keep": 1, "drop": 2}
+
+
+@pytest.mark.parametrize(
+    ("payload", "path", "expected"),
+    [
+        (
+            {"config.v1": {"optional": 1, "keep": 2}, "config": {"v1": {"optional": 3}}},
+            r"config\.v1.optional",
+            {"config.v1": {"keep": 2}, "config": {"v1": {"optional": 3}}},
+        ),
+        (
+            {"kubernetes.io": {"pod.info": {"name": "p", "uid": "u"}}},
+            r"kubernetes\.io.pod\.info.name",
+            {"kubernetes.io": {"pod.info": {"uid": "u"}}},
+        ),
+        (
+            {"tools": [{"a.b": 1, "keep": 1}, {"a.b": 2, "keep": 2}]},
+            r"tools[*].a\.b",
+            {"tools": [{"keep": 1}, {"keep": 2}]},
+        ),
+        (
+            {"config.v1": {"items": [{"x": 1, "y": 2}]}},
+            r"config\.v1.items[0].x",
+            {"config.v1": {"items": [{"y": 2}]}},
+        ),
+    ],
+)
+def test_delete_nested_value_removes_the_key_named_by_an_escaped_dot_path(
+    payload: dict[str, object], path: str, expected: dict[str, object]
+):
+    snapshot: Final = copy.deepcopy(payload)
+    assert delete_nested_value(payload, path) == expected
+    assert payload == snapshot
+
+
+def test_escaped_dot_path_names_the_same_key_for_read_and_delete():
+    payload: Final = MappingProxyType({"config.v1": {"optional": 1, "keep": 2}, "plain": {"optional": 3, "keep": 4}})
+    path: Final = r"config\.v1.optional"
+    assert get_nested_value(payload, path) == 1
+    assert delete_nested_values(payload, (path, "plain.optional")) == {"config.v1": {"keep": 2}, "plain": {"keep": 4}}
+    assert payload == {"config.v1": {"optional": 1, "keep": 2}, "plain": {"optional": 3, "keep": 4}}

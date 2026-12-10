@@ -24,10 +24,19 @@ additional_drop_params to remove nested fields from optional parameters.
 """
 
 import copy
+import re
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import chain
 from typing import Any, Final, TypeVar
 
 T = TypeVar("T")
+
+_UNESCAPED_DOT: Final = re.compile(r"(?<!\\)\.")
+_FIELD_OR_BRACKET: Final = re.compile(r"[^\[]+|\[[^\]\[]*\]")
+
+
+def _split_key_path(path: str) -> tuple[str, ...]:
+    return tuple(part.replace("\\.", ".") for part in _UNESCAPED_DOT.split(path))
 
 
 def get_nested_value(data: Mapping[str, object], key_path: str, default: T | None = None) -> T | None:
@@ -58,15 +67,9 @@ def get_nested_value(data: Mapping[str, object], key_path: str, default: T | Non
     # Remove metadata. prefix if it exists
     key_path = key_path.replace("metadata.", "", 1) if key_path.startswith("metadata.") else key_path
 
-    # Split the key path into parts, respecting escaped dots (\.)
-    # Use a temporary placeholder, split on unescaped dots, then restore
-    placeholder: Final = "\x00"
-    parts = key_path.replace("\\.", placeholder).split(".")
-    parts = [p.replace(placeholder, ".") for p in parts]
-
     # Traverse through the dictionary
     current: Any = data
-    for part in parts:
+    for part in _split_key_path(key_path):
         try:
             current = current[part]
         except (KeyError, TypeError):
@@ -80,12 +83,13 @@ def get_nested_value(data: Mapping[str, object], key_path: str, default: T | Non
     return current if isinstance(current, type(default)) else default
 
 
-def _parse_path_segments(path: str) -> list[str]:
+def _parse_path_segments(path: str) -> tuple[str, ...]:
     """
     Parse a JSONPath-like string into segments using regex.
 
     Handles:
     - Dot notation: "a.b.c" → ["a", "b", "c"]
+    - Escaped dots: "a\\.b.c" → ["a.b", "c"]
     - Array wildcards: "a[*].b" → ["a", "[*]", "b"]
     - Array indices: "a[0].b" → ["a", "[0]", "b"]
 
@@ -99,13 +103,7 @@ def _parse_path_segments(path: str) -> list[str]:
         >>> _parse_path_segments("tools[*].arr[0].field")
         ["tools", "[*]", "arr", "[0]", "field"]
     """
-    import re
-
-    # Match field names OR bracket expressions
-    # Pattern: field_name (anything except . or [) | [anything_in_brackets except [ or ]]
-    pattern: Final = r"[^\.\[]+|\[[^\]\[]*\]"
-    segments: Final = re.findall(pattern, path)
-    return segments
+    return tuple(chain.from_iterable(_FIELD_OR_BRACKET.findall(part) for part in _split_key_path(path)))
 
 
 def _delete_nested_value_custom(
@@ -195,6 +193,7 @@ def delete_nested_value(
     Supports:
     - "field" - top-level field
     - "parent.child" - nested field
+    - "parent\\.with\\.dots.child" - keys containing dots (escape with backslash)
     - "array[*]" - all array elements (wildcard)
     - "array[0]" - specific array element (index)
     - "array[*].field" - field in all array elements
