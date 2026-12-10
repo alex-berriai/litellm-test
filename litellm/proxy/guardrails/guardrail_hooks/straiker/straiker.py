@@ -340,7 +340,7 @@ def _route_has_translation(request_data: Mapping[str, object]) -> bool:
     from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
     from litellm.llms import load_guardrail_translation_mappings
 
-    route: Final = _as_opaque_dict(request_data.get("litellm_metadata")).get("user_api_key_request_route")
+    route: Final = _merged_metadata(request_data).get("user_api_key_request_route")
     if not isinstance(route, str) or not route:
         return False
     mappings: Final = load_guardrail_translation_mappings()
