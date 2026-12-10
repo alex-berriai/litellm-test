@@ -12,6 +12,7 @@ import logging
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import uuid
@@ -6744,6 +6745,56 @@ def test_sync_router_call_does_not_nest_the_global_num_retries_under_router_retr
 ) -> None:
     monkeypatch.setattr(litellm, "num_retries", 2)
     assert _count_sync_router_attempts(monkeypatch, endpoint, router_num_retries=1, deployment_num_retries=None) == 2
+
+
+SYNC_SDK_RETRIED_CALLS: Final[dict[str, tuple[str, Callable[[], object]]]] = {
+    "completion": (
+        "/v1/chat/completions",
+        lambda: litellm.completion(
+            model="openai/gpt-4o-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base="https://sdk-retry.local/v1",
+            api_key="sk-test",
+            num_retries=1,
+        ),
+    ),
+    "responses": (
+        "/v1/responses",
+        lambda: litellm.responses(
+            model="openai/gpt-4o-mini",
+            input="hi",
+            api_base="https://sdk-retry.local/v1",
+            api_key="sk-test",
+            num_retries=1,
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("endpoint", sorted(SYNC_SDK_RETRIED_CALLS))
+def test_sync_sdk_retries_without_tenacity_raise_the_provider_error(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    path, call = SYNC_SDK_RETRIED_CALLS[endpoint]
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setitem(sys.modules, "tenacity", None)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    try:
+        with respx.mock(assert_all_called=True) as respx_mock:
+            respx_mock.post(f"https://sdk-retry.local{path}").mock(
+                return_value=httpx.Response(
+                    500,
+                    headers={"retry-after": "0"},
+                    json={"error": {"message": "upstream exploded", "type": "server_error"}},
+                )
+            )
+            with pytest.raises(litellm.InternalServerError, match="upstream exploded") as caught:
+                call()
+    finally:
+        litellm.in_memory_llm_clients_cache.flush_cache()
+
+    assert caught.value.status_code == 500
 
 
 @pytest.mark.asyncio
